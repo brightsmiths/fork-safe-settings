@@ -1,0 +1,143 @@
+name: Sync Upstream Safe Settings
+
+on:
+    schedule:
+        # Weekly run (Monday 06:00 UTC)
+        - cron: "0 6 * * 1"
+    workflow_dispatch:
+        inputs:
+            upstream_owner:
+                description: "Upstream repository owner"
+                required: true
+                default: github
+            upstream_repo:
+                description: "Upstream repository name"
+                required: true
+                default: safe-settings
+            last_sha_file:
+                description: "Path to file storing last processed SHA in this repo"
+                required: true
+                default: upstream-last-sha.txt
+            branch_prefix:
+                description: "Prefix for the branch created for the sync"
+                required: false
+                default: sync/upstream
+
+jobs:
+    sync:
+        runs-on: ubuntu-latest
+        permissions:
+            contents: write
+            pull-requests: write
+        steps:
+            - name: Checkout target repository
+              uses: actions/checkout@v4
+              with:
+                  persist-credentials: true
+                  fetch-depth: 0
+
+            - name: Checkout upstream repository
+              uses: actions/checkout@v4
+              with:
+                  repository: ${{ inputs.upstream_owner || 'github' }}/${{ inputs.upstream_repo || 'safe-settings' }}
+                  path: upstream
+                  fetch-depth: 0
+
+            - name: Check for upstream changes and copy files
+              id: sync
+              env:
+                  LAST_SHA_FILE: ${{ inputs.last_sha_file || 'upstream-last-sha.txt' }}
+                  BRANCH_PREFIX: ${{ inputs.branch_prefix || 'sync/upstream' }}
+                  UPSTREAM_OWNER: ${{ inputs.upstream_owner || 'github' }}
+                  UPSTREAM_REPO: ${{ inputs.upstream_repo || 'safe-settings' }}
+              run: |
+                  set -euo pipefail
+                  echo "Reading last processed SHA from $LAST_SHA_FILE"
+                  LAST_SHA=""
+                  if [ -f "$LAST_SHA_FILE" ]; then
+                    LAST_SHA=$(cat "$LAST_SHA_FILE" | tr -d '[:space:]' || true)
+                  fi
+                  echo "Last SHA: $LAST_SHA"
+                  NEW_SHA=$(git -C upstream rev-parse HEAD)
+                  echo "Upstream HEAD: $NEW_SHA"
+                  if [ "$NEW_SHA" = "$LAST_SHA" ]; then
+                    echo "No changes since $LAST_SHA"
+                    echo "changed=false" >> "$GITHUB_OUTPUT"
+                    exit 0
+                  fi
+                  echo "Changes detected: will sync"
+
+                  UPSTREAM_REPO_URL="https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}"
+                  NEW_SHA_SHORT="${NEW_SHA:0:7}"
+                  NEW_SHA_DISPLAY="[\`${NEW_SHA_SHORT}\`](${UPSTREAM_REPO_URL}/commit/${NEW_SHA})"
+
+                  # Compute commit range metadata while the upstream checkout still exists.
+                  if [ -n "$LAST_SHA" ]; then
+                    LAST_SHA_SHORT="${LAST_SHA:0:7}"
+                    LAST_SHA_DISPLAY="[\`${LAST_SHA_SHORT}\`](${UPSTREAM_REPO_URL}/commit/${LAST_SHA})"
+                    COMPARE_URL="${UPSTREAM_REPO_URL}/compare/${LAST_SHA}...${NEW_SHA}"
+                    COMMIT_COUNT=$(git -C upstream rev-list --count "${LAST_SHA}..HEAD" 2>/dev/null || echo "unknown")
+                    {
+                      echo "commit_log<<__COMMIT_LOG__"
+                      git -C upstream log --format="- [\`%h\`](${UPSTREAM_REPO_URL}/commit/%H) %s" -50 "${LAST_SHA}..HEAD"
+                      echo "__COMMIT_LOG__"
+                    } >> "$GITHUB_OUTPUT"
+                  else
+                    LAST_SHA_DISPLAY="none (first sync)"
+                    COMPARE_URL="${UPSTREAM_REPO_URL}/commit/${NEW_SHA}"
+                    COMMIT_COUNT="unknown (first sync)"
+                    {
+                      echo "commit_log<<__COMMIT_LOG__"
+                      git -C upstream log --format="- [\`%h\`](${UPSTREAM_REPO_URL}/commit/%H) %s" -50
+                      echo "__COMMIT_LOG__"
+                    } >> "$GITHUB_OUTPUT"
+                  fi
+
+                  # Copy files from upstream to repository root excluding .git, .github, and
+                  # the upstream checkout dir itself (rsync --delete would otherwise race
+                  # against its own source, causing "file has vanished" errors).
+                  rsync -a --delete --exclude='.git' --exclude='.github' --exclude='upstream' upstream/ ./
+                  # Remove the upstream checkout so it is not committed into the PR.
+                  rm -rf upstream
+
+                  # Update last SHA file; create-pull-request will commit all changes
+                  echo "$NEW_SHA" > "$LAST_SHA_FILE"
+                  BRANCH="${BRANCH_PREFIX}-${NEW_SHA}"
+                  echo "changed=true" >> "$GITHUB_OUTPUT"
+                  echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+                  echo "new_sha=$NEW_SHA" >> "$GITHUB_OUTPUT"
+                  echo "last_sha=$LAST_SHA" >> "$GITHUB_OUTPUT"
+                  echo "new_sha_display=$NEW_SHA_DISPLAY" >> "$GITHUB_OUTPUT"
+                  echo "last_sha_display=$LAST_SHA_DISPLAY" >> "$GITHUB_OUTPUT"
+                  echo "commit_count=$COMMIT_COUNT" >> "$GITHUB_OUTPUT"
+                  echo "compare_url=$COMPARE_URL" >> "$GITHUB_OUTPUT"
+                  echo "upstream_repo_url=$UPSTREAM_REPO_URL" >> "$GITHUB_OUTPUT"
+
+            - name: Create Pull Request
+              if: steps.sync.outputs.changed == 'true'
+              uses: peter-evans/create-pull-request@v6
+              with:
+                  token: ${{ secrets.GITHUB_TOKEN }}
+                  commit-message: "chore(sync): update from upstream ${{ steps.sync.outputs.new_sha }}"
+                  branch: ${{ steps.sync.outputs.branch }}
+                  base: main
+                  title: "chore(sync): update from upstream ${{ steps.sync.outputs.new_sha }}"
+                  body: |
+                      ## Upstream Sync
+
+                      This PR updates this repository with changes from [`${{ inputs.upstream_owner || 'github' }}/${{ inputs.upstream_repo || 'safe-settings' }}`](${{ steps.sync.outputs.upstream_repo_url }}).
+
+                      | | SHA |
+                      |---|---|
+                      | Previously synced | ${{ steps.sync.outputs.last_sha_display }} |
+                      | Now syncing to | ${{ steps.sync.outputs.new_sha_display }} |
+
+                      **[View all changes](${{ steps.sync.outputs.compare_url }})** — ${{ steps.sync.outputs.commit_count }} commit(s)
+
+                      ### Commits included
+
+                      ${{ steps.sync.outputs.commit_log }}
+
+                      > [!CAUTION]
+                      > Review the diff carefully before merging. This sync overwrites files
+                      > from upstream and may conflict with local customisations in this fork.
