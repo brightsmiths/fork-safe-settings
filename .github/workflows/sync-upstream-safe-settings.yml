@@ -93,10 +93,11 @@ jobs:
                     } >> "$GITHUB_OUTPUT"
                   fi
 
-                  # Copy files from upstream to repository root excluding .git, .github, and
+                  # Copy files from upstream to repository root excluding .git, .github, the
+                  # local .gitattributes (--delete would otherwise remove it), and
                   # the upstream checkout dir itself (rsync --delete would otherwise race
                   # against its own source, causing "file has vanished" errors).
-                  rsync -a --delete --exclude='.git' --exclude='.github' --exclude='upstream' upstream/ ./
+                  rsync -a --delete --exclude='.git' --exclude='.github' --exclude='.gitattributes' --exclude='upstream' upstream/ ./
                   # Remove the upstream checkout so it is not committed into the PR.
                   rm -rf upstream
 
