@@ -25,5 +25,4 @@ jobs:
     strategy:
       matrix:
         node-version:
-          - 18
-          - 20
+          - 22
